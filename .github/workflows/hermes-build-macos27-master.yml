@@ -1,0 +1,123 @@
+name: Hermes Build Mac Mouse Fix macOS 27 master
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - hermes/macos27-master-build-e158a2d
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build transferable app zip
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Environment
+        run: |
+          set -euxo pipefail
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          git rev-parse HEAD
+          git log -1 --oneline
+
+      - name: Verify macOS 27 fix commit is included
+        run: |
+          set -euxo pipefail
+          git merge-base --is-ancestor f92d2d53a055bfef747ca939ef8eb453f70168b5 HEAD
+          git show --no-patch --oneline f92d2d53a055bfef747ca939ef8eb453f70168b5
+
+      - name: List schemes and resolve Swift packages
+        run: |
+          set -euxo pipefail
+          xcodebuild -list -project "Mouse Fix.xcodeproj"
+          xcodebuild -resolvePackageDependencies \
+            -project "Mouse Fix.xcodeproj" \
+            -scheme "App - Release"
+
+      - name: Build app without Developer ID signing
+        run: |
+          set -euxo pipefail
+          DERIVED="$PWD/DerivedData"
+          mkdir -p "$DERIVED"
+          xcodebuild build \
+            -project "Mouse Fix.xcodeproj" \
+            -scheme "App - Release" \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$DERIVED" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS="arm64 x86_64"
+
+      - name: Package zip and checksums
+        run: |
+          set -euxo pipefail
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          APP="$PWD/DerivedData/Build/Products/Release/Mac Mouse Fix.app"
+          OUT="$PWD/hermes-build-output"
+          ZIP="$OUT/MacMouseFixApp-master-macos27-fix-${SHORT_SHA}.zip"
+          README="$OUT/README-macos27-test.txt"
+
+          test -d "$APP"
+          mkdir -p "$OUT"
+
+          # Add an ad-hoc signature so the bundle is at least internally signed.
+          # This is NOT a Developer ID signature and is NOT notarized.
+          codesign --force --deep --sign - "$APP" || true
+
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" | tee "$OUT/bundle-id.txt"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" | tee "$OUT/bundle-version.txt" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist" | tee "$OUT/bundle-build.txt" || true
+          codesign -dv "$APP" 2> "$OUT/codesign.txt" || true
+          spctl -a -vv "$APP" > "$OUT/spctl.txt" 2>&1 || true
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+          shasum -a 256 "$ZIP" | tee "$ZIP.sha256"
+
+          cat > "$README" <<EOF
+          Mac Mouse Fix macOS 27 test build
+          =================================
+
+          Source repo: https://github.com/noah-nuebling/mac-mouse-fix
+          Source commit: $(git rev-parse HEAD)
+          Required fix included: f92d2d53a055bfef747ca939ef8eb453f70168b5
+          Artifact: $(basename "$ZIP")
+
+          Important caveats:
+          - This is a CI-built test artifact from official master, not an official Mac Mouse Fix release.
+          - It is not signed with the maintainer's Developer ID and is not notarized by Apple.
+          - macOS Gatekeeper may block it; use only if you understand the risk.
+          - After copying to the macOS 27 beta machine, put Mac Mouse Fix.app in /Applications and re-grant Accessibility permission.
+          - If you see a quarantine/Gatekeeper warning on your own test machine, you may need to remove quarantine manually for this test build.
+
+          Suggested test:
+          1. Quit the currently running Mac Mouse Fix.
+          2. Back up or move the existing /Applications/Mac Mouse Fix.app.
+          3. Unzip this artifact and place Mac Mouse Fix.app in /Applications.
+          4. Open it once, handle Gatekeeper prompts, then re-authorize Accessibility.
+          5. Test Click and Drag -> Spaces & Mission Control on macOS 27 beta.
+          EOF
+
+          find "$OUT" -maxdepth 1 -type f -print -exec ls -lh {} \;
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-mouse-fix-master-macos27-test-build
+          path: hermes-build-output/*
+          if-no-files-found: error
+          retention-days: 7
